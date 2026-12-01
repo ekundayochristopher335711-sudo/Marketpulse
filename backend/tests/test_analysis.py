@@ -1,27 +1,12 @@
 import json
-import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi import HTTPException
-from starlette.requests import Request
 
 from backend.app import main
 from backend.app.schemas import AnalysisCategory, MarketAnalysisRequest
-
-
-def make_request(host: str) -> Request:
-    return Request({
-        "type": "http",
-        "method": "POST",
-        "path": "/api/analysis",
-        "headers": [],
-        "query_string": b"",
-        "client": (host, 8000),
-        "server": ("localhost", 8000),
-        "scheme": "http",
-    })
 
 
 def make_payload() -> MarketAnalysisRequest:
@@ -49,15 +34,26 @@ class AnalysisEndpointTests(unittest.TestCase):
             patch.object(main, "OPENAI_MODEL", ""),
         ):
             with self.assertRaises(HTTPException) as error:
-                main.analyze_market(make_payload(), make_request("127.0.0.1"))
+                main.require_ai_user()
         self.assertEqual(error.exception.status_code, 503)
 
-    def test_analysis_rejects_remote_requests_even_with_legacy_enable_flag(self) -> None:
-        with patch.dict(os.environ, {"ALLOW_REMOTE_AI_ANALYSIS": "true"}):
+    def test_analysis_rejects_unallowlisted_supabase_user(self) -> None:
+        with (
+            patch.object(main, "OPENAI_API_KEY", "test-key"),
+            patch.object(main, "OPENAI_MODEL", "test-model"),
+            patch.object(main, "SUPABASE_URL", "https://supabase.example"),
+            patch.object(main, "SUPABASE_PUBLISHABLE_KEY", "test-publishable-key"),
+            patch.object(main, "AI_ALLOWED_EMAILS", {"allowed@example.com"}),
+            patch.object(
+                main,
+                "verify_supabase_user",
+                return_value={"id": "test-user", "email": "blocked@example.com"},
+            ) as verify_user,
+        ):
             with self.assertRaises(HTTPException) as error:
-                main.analyze_market(make_payload(), make_request("203.0.113.8"))
+                main.require_ai_user("Bearer test-token")
         self.assertEqual(error.exception.status_code, 403)
-        self.assertTrue(main.analysis_status()["local_only"])
+        verify_user.assert_called_once_with("Bearer test-token")
 
     def test_analysis_sends_only_aggregates_and_returns_model_output(self) -> None:
         captured: dict[str, object] = {}
@@ -75,10 +71,12 @@ class AnalysisEndpointTests(unittest.TestCase):
             patch.object(main, "OPENAI_API_KEY", "test-key"),
             patch.object(main, "OPENAI_MODEL", "test-model"),
             patch.object(main, "OpenAI", FakeOpenAI),
+            patch.object(main, "reserve_ai_usage") as reserve_usage,
         ):
-            result = main.analyze_market(make_payload(), make_request("127.0.0.1"))
+            result = main.analyze_market(make_payload(), {"id": "test-user"})
 
         submitted = json.loads(str(captured["input"]))
+        reserve_usage.assert_called_once_with("test-user")
         self.assertEqual(result["analysis"], "Observed: 3 phone listings.")
         self.assertEqual(result["model"], "test-model")
         self.assertFalse(captured["store"])
