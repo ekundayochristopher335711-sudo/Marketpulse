@@ -5,6 +5,12 @@ on:
     # 03:17 and 15:17 in Nigeria (UTC+1); offset from the busiest hour.
     - cron: "17 2,14 * * *"
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Run all enabled, approved sources now"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -46,4 +52,8 @@ jobs:
       - name: Apply database migrations
         run: python -m alembic upgrade head
       - name: Collect due sources once
+        if: ${{ github.event_name == 'schedule' || inputs.force != true }}
         run: python -m app.worker --once
+      - name: Collect all enabled sources once
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.force == true }}
+        run: python -m app.worker --once --force

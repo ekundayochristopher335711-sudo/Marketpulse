@@ -8,9 +8,18 @@ export type AIAuthSession = { accessToken: string; email: string }
 type AIAuthPanelProps = {
   client: SupabaseClient | null
   onSessionChange: (session: AIAuthSession | null) => void
+  title?: string
+  description?: string
+  actionLabel?: string
 }
 
-export function AIAuthPanel({ client, onSessionChange }: AIAuthPanelProps) {
+export function AIAuthPanel({
+  client,
+  onSessionChange,
+  title = 'Private AI access',
+  description = 'Sign in with the Supabase account approved for this MarketPulse API.',
+  actionLabel = 'AI analysis',
+}: AIAuthPanelProps) {
   const [session, setSession] = useState<Session | null>(null)
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -81,16 +90,16 @@ export function AIAuthPanel({ client, onSessionChange }: AIAuthPanelProps) {
   }
 
   return (
-    <section className="panel ai-auth-panel" aria-label="Sign in for OpenAI analysis">
+    <section className="panel ai-auth-panel" aria-label={title}>
       <div className="ai-auth-icon"><ShieldCheck size={17} /></div>
       <div className="ai-auth-content">
         <div className="ai-auth-heading">
-          <div><h3>Private AI access</h3><p>Sign in with the Supabase account approved for this MarketPulse API.</p></div>
+          <div><h3>{title}</h3><p>{description}</p></div>
           {session && <span className="status-pill status-active">Signed in</span>}
         </div>
         {!client ? (
           <div className="analysis-error" role="status">
-            Supabase sign-in needs <code>VITE_SUPABASE_URL</code> and <code>VITE_SUPABASE_PUBLISHABLE_KEY</code> in the Vercel frontend settings.
+            Supabase sign-in needs <code>VITE_SUPABASE_URL</code> and <code>VITE_SUPABASE_PUBLISHABLE_KEY</code> in the frontend settings.
           </div>
         ) : loading ? (
           <p className="ai-auth-hint">Checking your sign-in…</p>
@@ -110,7 +119,7 @@ export function AIAuthPanel({ client, onSessionChange }: AIAuthPanelProps) {
             </button>
           </form>
         )}
-        {!session && client && !loading && <p className="ai-auth-hint">Use an account created in Supabase Authentication → Users. Only allowlisted email addresses can run AI analysis.</p>}
+        {!session && client && !loading && <p className="ai-auth-hint">Use an account created in Supabase Authentication → Users. Only allowlisted email addresses can use {actionLabel}.</p>}
         {error && <div className="analysis-error" role="alert">{error}</div>}
       </div>
     </section>

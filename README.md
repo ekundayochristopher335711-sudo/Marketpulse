@@ -146,6 +146,8 @@ The Overview page also reads database-backed market metrics and a small page of 
 
 The listing and analytics read endpoints are open in local development when `MARKETPULSE_READ_TOKEN` is empty. For a private deployment, set that backend token and the matching frontend `VITE_API_READ_TOKEN`; the API also applies a dependency-free per-process rate limit. This is a useful baseline, not a replacement for accounts, roles, a shared rate limiter, or a managed gateway.
 
+The **Data sources** page can start an immediate collection through GitHub Actions. The API checks the caller's Supabase session against `MARKETPULSE_COLLECTION_ALLOWED_EMAILS`, then dispatches the workflow with its `force` input so all enabled and approved sources with registered connectors run regardless of their next scheduled time. The frontend needs `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY`, and the API needs `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY`. Add `MARKETPULSE_GITHUB_ACTIONS_TOKEN` as a server-only Vercel environment variable using a fine-grained GitHub token scoped to this repository with **Actions: write** permission. Set `MARKETPULSE_GITHUB_REPOSITORY` to `owner/repository` and `MARKETPULSE_GITHUB_REF` to the branch to run, which defaults to `main`. The button reports that GitHub queued the request. It does not wait for the collection to finish.
+
 Backend tests:
 ```bash
 cd ..
@@ -173,7 +175,7 @@ When AI analysis is requested, only aggregate statistics and category labels go 
 - The database-backed Overview is read-only and shows only records already ingested into the backend; it does not merge them into the local workspace dataset.
 - The database can store price observations, but there are no live observations, verified transactions, or independently collected demand signals yet.
 - OpenAI analysis requires a configured backend key/model and an available API connection. A free rule-based local analysis is available without OpenAI.
-- General user accounts, per-user roles, cloud sync, and team features are not configured. Supabase Auth gates only the optional OpenAI Reports action for explicitly allowlisted email addresses. Admin and worker access still use separate shared server-side tokens; do not expose them in browser code.
+- General user accounts, per-user roles, cloud sync, and team features are not configured. Supabase Auth gates the optional OpenAI Reports action and the manual collection button for separately allowlisted email addresses. Admin and worker access still use separate server-side credentials; do not expose them in browser code.
 
 ## Remaining deployment steps
 1. Save the Supabase `DATABASE_URL` in Vercel and as a GitHub Actions secret using the copy helper described above.
@@ -189,7 +191,11 @@ Services. Set the Vercel project's framework preset to **Services** so the
 configuration is used. `/api/*` requests route to FastAPI and all other paths
 route to the frontend on the same domain. In the Vercel project environment,
 set server-side `DATABASE_URL`, `MARKETPULSE_READ_TOKEN`,
-`MARKETPULSE_ADMIN_TOKEN`, and `MARKETPULSE_INGEST_TOKEN`. To enable private
+`MARKETPULSE_ADMIN_TOKEN`, and `MARKETPULSE_INGEST_TOKEN`. For the manual
+collection button, also set `MARKETPULSE_COLLECTION_ALLOWED_EMAILS`,
+`MARKETPULSE_GITHUB_ACTIONS_TOKEN`, and
+`MARKETPULSE_GITHUB_REPOSITORY`. `MARKETPULSE_GITHUB_REF` defaults to `main`.
+To enable private
 OpenAI analysis, also set server-side `OPENAI_API_KEY`, `OPENAI_MODEL`,
 `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, and
 `MARKETPULSE_AI_ALLOWED_EMAILS` to the email of the Supabase Auth user you

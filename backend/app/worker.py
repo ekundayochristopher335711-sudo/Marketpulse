@@ -73,26 +73,31 @@ def recover_interrupted_runs() -> int:
         return len(stale_runs)
 
 
-def claim_due_jobs(now: datetime | None = None) -> list[CollectionJob]:
+def claim_due_jobs(
+    now: datetime | None = None,
+    force: bool = False,
+) -> list[CollectionJob]:
     current_time = now or datetime.now(timezone.utc)
     jobs: list[CollectionJob] = []
     with Session(engine) as session:
-        sources = session.exec(
-            select(MarketplaceSource)
-            .where(
-                MarketplaceSource.enabled.is_(True),
-                MarketplaceSource.permission_status == "approved",
+        statement = select(MarketplaceSource).where(
+            MarketplaceSource.enabled.is_(True),
+            MarketplaceSource.permission_status == "approved",
+            ~MarketplaceSource.source_key.in_(
+                select(CollectionRun.source_key).where(
+                    CollectionRun.status == "running"
+                )
+            ),
+        )
+        if not force:
+            statement = statement.where(
                 or_(
                     MarketplaceSource.next_run_at.is_(None),
                     MarketplaceSource.next_run_at <= current_time,
-                ),
-                ~MarketplaceSource.source_key.in_(
-                    select(CollectionRun.source_key).where(
-                        CollectionRun.status == "running"
-                    )
-                ),
+                )
             )
-            .with_for_update(skip_locked=True)
+        sources = session.exec(
+            statement.with_for_update(skip_locked=True)
         ).all()
 
         for source in sources:
@@ -225,21 +230,21 @@ async def execute_job(job: CollectionJob) -> None:
                 session.commit()
 
 
-async def run_due_jobs_once() -> int:
-    jobs = claim_due_jobs()
+async def run_due_jobs_once(force: bool = False) -> int:
+    jobs = claim_due_jobs(force=force)
     # Each connector keeps its own request spacing. Run independent sources
     # together so an hourly source cannot block the rest of the collector.
     await asyncio.gather(*(execute_job(job) for job in jobs))
     return len(jobs)
 
 
-async def run_worker(once: bool = False) -> None:
+async def run_worker(once: bool = False, force: bool = False) -> None:
     recovered = recover_interrupted_runs()
     if recovered:
         logger.warning("Marked %s interrupted collection runs as failed.", recovered)
     logger.info("MarketPulse collection worker started.")
     if once:
-        started = await run_due_jobs_once()
+        started = await run_due_jobs_once(force=force)
         logger.info("Single collection cycle finished. Jobs started: %s.", started)
         return
 
@@ -258,9 +263,16 @@ if __name__ == "__main__":
         action="store_true",
         help="Run one due-source collection cycle and exit.",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Run all enabled and approved sources, regardless of their schedule.",
+    )
     arguments = parser.parse_args()
+    if arguments.force and not arguments.once:
+        parser.error("--force can only be used with --once.")
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO"),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    asyncio.run(run_worker(once=arguments.once))
+    asyncio.run(run_worker(once=arguments.once, force=arguments.force))

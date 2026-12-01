@@ -4,6 +4,7 @@ import hmac
 import json
 import logging
 import os
+import re
 from threading import Lock
 from time import monotonic
 from typing import Optional
@@ -54,6 +55,14 @@ AI_ALLOWED_EMAILS = {
     for email in os.getenv("MARKETPULSE_AI_ALLOWED_EMAILS", "").split(",")
     if email.strip()
 }
+COLLECTION_ALLOWED_EMAILS = {
+    email.strip().lower()
+    for email in os.getenv("MARKETPULSE_COLLECTION_ALLOWED_EMAILS", "").split(",")
+    if email.strip()
+}
+GITHUB_ACTIONS_TOKEN = os.getenv("MARKETPULSE_GITHUB_ACTIONS_TOKEN", "").strip()
+GITHUB_REPOSITORY = os.getenv("MARKETPULSE_GITHUB_REPOSITORY", "").strip()
+GITHUB_REF = os.getenv("MARKETPULSE_GITHUB_REF", "main").strip()
 AI_DAILY_LIMIT = min(50, max(1, int(os.getenv("MARKETPULSE_AI_DAILY_LIMIT", "10"))))
 AI_REQUESTS_PER_MINUTE = min(
     10, max(1, int(os.getenv("MARKETPULSE_AI_REQUESTS_PER_MINUTE", "3")))
@@ -157,18 +166,14 @@ def require_read_access(
         events.append(now)
 
 
-def require_ai_user(
-    authorization: Optional[str] = Header(default=None),
-) -> dict[str, str]:
-    if not OPENAI_API_KEY or not OPENAI_MODEL:
-        raise HTTPException(status_code=503, detail="OpenAI analysis is not configured.")
-    if not SUPABASE_URL or not SUPABASE_PUBLISHABLE_KEY or not AI_ALLOWED_EMAILS:
+def verify_supabase_user(authorization: Optional[str]) -> dict[str, str]:
+    if not SUPABASE_URL or not SUPABASE_PUBLISHABLE_KEY:
         raise HTTPException(
             status_code=503,
-            detail="Secure AI access is not configured on the MarketPulse API.",
+            detail="Supabase sign-in is not configured on the MarketPulse API.",
         )
     if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(status_code=401, detail="Sign in to use OpenAI analysis.")
+        raise HTTPException(status_code=401, detail="Sign in to continue.")
 
     access_token = authorization[7:].strip()
     if not access_token or len(access_token) > 8192:
@@ -204,9 +209,40 @@ def require_ai_user(
     )
     if not isinstance(user_id, str) or not isinstance(email, str) or not email or not email_confirmed_at:
         raise HTTPException(status_code=401, detail="Your Supabase account has no verified email.")
-    if email.strip().lower() not in AI_ALLOWED_EMAILS:
+    return {"id": user_id, "email": email.strip().lower()}
+
+
+def require_ai_user(
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, str]:
+    if not OPENAI_API_KEY or not OPENAI_MODEL:
+        raise HTTPException(status_code=503, detail="OpenAI analysis is not configured.")
+    if not SUPABASE_URL or not SUPABASE_PUBLISHABLE_KEY or not AI_ALLOWED_EMAILS:
+        raise HTTPException(
+            status_code=503,
+            detail="Secure AI access is not configured on the MarketPulse API.",
+        )
+    user = verify_supabase_user(authorization)
+    if user["email"] not in AI_ALLOWED_EMAILS:
         raise HTTPException(status_code=403, detail="This account is not allowed to use AI analysis.")
-    return {"id": user_id}
+    return {"id": user["id"]}
+
+
+def require_collection_operator(
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, str]:
+    if not COLLECTION_ALLOWED_EMAILS:
+        raise HTTPException(
+            status_code=503,
+            detail="Manual collection access is not configured on the MarketPulse API.",
+        )
+    user = verify_supabase_user(authorization)
+    if user["email"] not in COLLECTION_ALLOWED_EMAILS:
+        raise HTTPException(
+            status_code=403,
+            detail="This account is not allowed to run market collection.",
+        )
+    return user
 
 
 def reserve_ai_usage(user_id: str) -> None:
@@ -519,6 +555,90 @@ def admin_audit(
         )
         for entry in logs
     ]
+
+
+@app.post("/api/admin/collection-runs/dispatch")
+def dispatch_collection(
+    operator: dict[str, str] = Depends(require_collection_operator),
+    session: Session = Depends(get_session),
+):
+    if not GITHUB_ACTIONS_TOKEN or not GITHUB_REPOSITORY or not GITHUB_REF:
+        raise HTTPException(
+            status_code=503,
+            detail="GitHub Actions dispatch is not configured on the MarketPulse API.",
+        )
+
+    repository_parts = GITHUB_REPOSITORY.split("/")
+    if len(repository_parts) != 2 or not all(
+        re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in repository_parts
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="The configured GitHub repository is invalid.",
+        )
+
+    enabled_sources = session.exec(
+        select(MarketplaceSource).where(
+            MarketplaceSource.enabled.is_(True),
+            MarketplaceSource.permission_status == "approved",
+        )
+    ).all()
+    if not any(connector_registry.available(source.source_key) for source in enabled_sources):
+        raise HTTPException(
+            status_code=409,
+            detail="There are no enabled, approved sources with a registered connector.",
+        )
+
+    owner, repository = repository_parts
+    dispatch_url = (
+        f"https://api.github.com/repos/{owner}/{repository}"
+        "/actions/workflows/collect-market-data.yml/dispatches"
+    )
+    try:
+        response = httpx.post(
+            dispatch_url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {GITHUB_ACTIONS_TOKEN}",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            json={"ref": GITHUB_REF, "inputs": {"force": True}},
+            timeout=10.0,
+        )
+    except httpx.HTTPError as error:
+        logger.warning("GitHub collection dispatch failed (%s).", type(error).__name__)
+        raise HTTPException(
+            status_code=503,
+            detail="Could not reach GitHub Actions. Try again later.",
+        ) from error
+
+    if not response.is_success:
+        logger.warning(
+            "GitHub rejected the collection dispatch with HTTP %s.",
+            response.status_code,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="GitHub Actions could not queue the collection. Check its configuration.",
+        )
+
+    try:
+        session.add(
+            AuditLog(
+                actor=f"supabase:{operator['id']}",
+                action="manual_collection_dispatch",
+                details_json=json.dumps(
+                    {"repository": GITHUB_REPOSITORY, "ref": GITHUB_REF}
+                ),
+            )
+        )
+        session.commit()
+    except Exception as error:
+        session.rollback()
+        logger.warning("Could not record the accepted manual collection dispatch (%s).", type(error).__name__)
+
+    logger.info("Manual collection dispatch accepted for operator %s.", operator["id"])
+    return {"status": "queued"}
 
 
 @app.get("/api/collection-runs", response_model=list[CollectionRunRead])

@@ -2,7 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { Activity, ArrowDownRight, ArrowUpRight, Bell, Bookmark, Boxes, ChartNoAxesCombined, ChevronDown, CircleHelp, Database, Download, ExternalLink, Filter, Gauge, LayoutDashboard, Menu, MoreHorizontal, PackageSearch, Search, Settings, ShieldCheck, SlidersHorizontal, Sparkles, TrendingUp, Upload, X, Zap } from 'lucide-react'
 import { locations, money, products as demoProducts } from './data'
-import { API_BASE_URL, getAnalysisStatus, getApiHealth, getExportListings, getMarketOverview, getMarketplaceSources, getRecentListings } from './api'
+import {
+ API_BASE_URL,
+ getAnalysisStatus,
+ getApiHealth,
+ getExportListings,
+ getMarketOverview,
+ getMarketplaceSources,
+ getRecentListings,
+ runManualCollection,
+} from './api'
 import type { AnalysisStatus, ApiListing, MarketOverview, MarketplaceSource } from './api'
 import { buildAnalysisPayload, buildLocalAnalysis, median, parseListingsCsv, toCsv } from './intelligence'
 import { isArrayOf, isBoolean, isNumberArray, readStored, writeStored } from './storage'
@@ -216,7 +225,7 @@ function App(){
      {page==='Price intelligence'&&<PriceView listings={visibleListings} setSelected={setSelected} saved={saved} toggleSave={toggleSave}/>}
     {page==='Opportunities'&&<OpportunityView listings={visibleListings} setSelected={setSelected}/>}
      {page==='Watchlist'&&<WatchlistView listings={visibleListings} saved={saved} priceAlerts={priceAlerts} toggleSave={toggleSave} setSelected={setSelected}/>}
-    {page==='Data sources'&&<SourcesView importFile={importFile} importedDataset={importedDataset} dataMode={dataMode} restoreDemo={restoreDemo} listingsCount={dataMode==='live'&&backendState.overview?backendState.overview.active_listings:visibleListings.length} downloadTemplate={downloadTemplate}/>}
+    {page==='Data sources'&&<SourcesView importFile={importFile} importedDataset={importedDataset} dataMode={dataMode} restoreDemo={restoreDemo} listingsCount={dataMode==='live'&&backendState.overview?backendState.overview.active_listings:visibleListings.length} downloadTemplate={downloadTemplate} authSession={aiAuthSession} onAuthSessionChange={setAiAuthSession}/>}
      {page==='Reports'&&<><AIAuthPanel client={supabase} onSessionChange={setAiAuthSession}/><ReportsView report={report} onGenerate={exportReport} importedDataset={visibleListings.length>0} analysis={analysis} localAnalysis={localAnalysis} analysisLoading={analysisLoading} analysisError={analysisError} analysisConsent={analysisConsent} setAnalysisConsent={setAnalysisConsent} onAnalyze={analyzeDataset} onAnalyzeLocally={analyzeLocally} openAiConfigured={analysisStatus.configured} openAiModel={analysisStatus.model} aiRemoteReady={!analysisStatus.local_only} aiDailyLimit={analysisStatus.daily_limit} aiAccessToken={aiAuthSession?.accessToken??''}/></>}
      {page==='Settings'&&<SettingsView settings={settings} onChange={updateSettings} notify={notify}/>}
     <footer><span>© 2026 MarketPulse</span><span><i className="green-dot"/> {dataMode==='live'?'Live Jiji data':dataMode==='imported'?'Imported dataset':dataMode==='demo'?'Demo fallback':'No data connected'}</span><span>Built for Nigeria's resale economy</span></footer>
@@ -320,8 +329,29 @@ function WatchlistView({listings,saved,priceAlerts,toggleSave,setSelected}:{list
  const alertCount=items.filter(item=>priceAlerts[String(item.id)]!==undefined).length
  return <div className="panel table-panel"><div className="panel-head"><div><h3>Saved products</h3><p>{items.length} products in your personal watchlist · {alertCount} price alert{alertCount===1?'':'s'}</p></div></div>{items.length?<ProductTable items={items} setSelected={setSelected} saved={saved} toggleSave={toggleSave}/>:<div className="empty-state"><Bookmark size={28}/><b>Your watchlist is empty</b><span>Save products from the explorer to track them here.</span></div>}</div>
 }
-function SourcesView({importFile,importedDataset,dataMode,restoreDemo,listingsCount,downloadTemplate}:{importFile:(file:File)=>void;importedDataset:boolean;dataMode:DataMode;restoreDemo:()=>void;listingsCount:number;downloadTemplate:()=>void}){
+type SourcesViewProps = {
+ importFile:(file:File)=>void
+ importedDataset:boolean
+ dataMode:DataMode
+ restoreDemo:()=>void
+ listingsCount:number
+ downloadTemplate:()=>void
+ authSession:AIAuthSession|null
+ onAuthSessionChange:(session:AIAuthSession|null)=>void
+}
+
+function SourcesView({
+ importFile,
+ importedDataset,
+ dataMode,
+ restoreDemo,
+ listingsCount,
+ downloadTemplate,
+ authSession,
+ onAuthSessionChange,
+}:SourcesViewProps){
  const [apiState,setApiState]=useState<{loading:boolean;error:string;sources:MarketplaceSource[]}>({loading:true,error:'',sources:[]})
+ const [dispatchState,setDispatchState]=useState<{loading:boolean;error:string;message:string}>({loading:false,error:'',message:''})
  const refreshApi=async()=>{
   setApiState(current=>({...current,loading:true,error:''}))
   try{
@@ -332,11 +362,44 @@ function SourcesView({importFile,importedDataset,dataMode,restoreDemo,listingsCo
    setApiState({loading:false,error:error instanceof TypeError?`Could not reach ${API_BASE_URL}. Start the backend and check CORS settings.`:error instanceof Error?error.message:'Could not load the source catalog.',sources:[]})
   }
  }
+ const runCollection=async()=>{
+  if(!authSession?.accessToken)return
+  setDispatchState({loading:true,error:'',message:''})
+  try{
+   await runManualCollection(authSession.accessToken)
+   setDispatchState({loading:false,error:'',message:'Collection was queued in GitHub Actions. It may wait behind a scheduled run.'})
+  }catch(error){
+   setDispatchState({loading:false,error:error instanceof Error?error.message:'Could not start collection.',message:''})
+  }
+ }
  useEffect(()=>{void refreshApi()},[])
+ const hasRunnableSources=apiState.sources.some(source=>source.enabled&&source.permission_status==='approved'&&source.connector_available)
  return <>
   <div className="source-intro"><div><div className="source-intro-icon"><Database/></div><h2>Bring in authorized market data</h2><p>Import a CSV export from a source you are permitted to access. CSV files stay in this browser. Server-side collection uses only enabled, approved connectors and never runs in the browser.</p><div className="source-actions"><label className="btn btn-primary csv-upload"><Upload size={15}/> Import listings CSV<input className="csv-file-input" type="file" accept=".csv,text/csv" onChange={event=>{const file=event.target.files?.[0];if(file){void importFile(file);event.target.value=''}}}/></label><button className="btn btn-secondary" onClick={downloadTemplate}><Download size={15}/> Download CSV template</button></div></div></div>
   <div className="source-cards"><div className="panel source-card"><div className="source-card-top"><div className="source-logo large"><Upload/></div><span className="status-pill status-active">Ready</span></div><h3>CSV import</h3><p>Replace the current workspace dataset with normalized listing rows.</p><div className="source-detail"><span>Current dataset</span><b>{dataMode==='live'?'Live Jiji data':dataMode==='imported'?'Imported CSV':dataMode==='demo'?'Demonstration data':'No dataset loaded'}</b></div><div className="source-detail"><span>Listings loaded</span><b>{listingsCount}</b></div><details className="csv-help"><summary>Required columns and supported fields</summary><p>Required: <code>title</code>, <code>category</code>, <code>price</code> (or <code>asking_price</code>), <code>location</code>, and <code>source</code> (or <code>source_name</code>).</p><p>Optional: <code>previous_price</code>, <code>condition</code>, <code>listed</code> (or <code>observed_at</code>), <code>views</code>, <code>saves</code>, <code>trend</code>, and <code>description</code>. Quote comma-containing values such as prices.</p></details>{importedDataset&&<button className="btn btn-secondary full-btn" onClick={restoreDemo}>Restore demonstration dataset</button>}</div></div>
-   <section className="panel source-card source-catalog"><div className="source-card-top"><div><h3>Backend source catalog</h3><p>Permission and connector status reported by the configured MarketPulse API.</p></div><button className="btn btn-secondary" onClick={()=>void refreshApi()} disabled={apiState.loading}>{apiState.loading?'Checking…':'Refresh status'}</button></div>{apiState.error&&<div className="analysis-error" role="alert">{apiState.error}</div>}{apiState.loading&&!apiState.sources.length&&!apiState.error&&<p>Checking API and database…</p>}{!apiState.loading&&!apiState.error&&apiState.sources.length===0&&<div className="empty-state"><Database size={22}/><span>No marketplace sources are configured.</span></div>}{apiState.sources.map(source=>{const state=sourceStatus(source);return <div className="source-detail source-catalog-row" key={source.source_key}><span><b>{source.name}</b><small>{source.access_method} · permission {source.permission_status}{source.permission_reference_present?' · reference recorded':''}</small><small>{source.connector_available?'Connector registered':'No connector registered'} · {source.permitted_categories.length?source.permitted_categories.join(', '):'no approved categories'}</small></span><span className={`status-pill ${state.tone}`}>{state.label}</span></div>})}</section>
+  <AIAuthPanel client={supabase} onSessionChange={onAuthSessionChange} title="Market collection access" description="Sign in with a Supabase account approved to start market collection." actionLabel="market collection"/>
+  <section className="panel source-card source-catalog">
+   <div className="source-card-top">
+    <div><h3>Manual collection</h3><p>Run every enabled, approved connector now. The request is queued in GitHub Actions.</p></div>
+    <button className="btn btn-primary" onClick={()=>void runCollection()} disabled={dispatchState.loading||apiState.loading||!hasRunnableSources||!authSession?.accessToken}>
+     <Zap size={15}/>{dispatchState.loading?'Starting…':'Run market collection now'}
+    </button>
+   </div>
+   {!authSession?.accessToken&&<p className="ai-auth-hint">Sign in above with an approved collection operator account.</p>}
+   {!apiState.loading&&!apiState.error&&!hasRunnableSources&&<p className="ai-auth-hint">No enabled, approved sources with registered connectors are ready to run.</p>}
+   {dispatchState.error&&<div className="analysis-error" role="alert">{dispatchState.error}</div>}
+   {dispatchState.message&&<div className="callout-note" role="status">{dispatchState.message}</div>}
+  </section>
+  <section className="panel source-card source-catalog">
+   <div className="source-card-top">
+    <div><h3>Backend source catalog</h3><p>Permission and connector status reported by the configured MarketPulse API.</p></div>
+    <button className="btn btn-secondary" onClick={()=>void refreshApi()} disabled={apiState.loading}>{apiState.loading?'Checking…':'Refresh status'}</button>
+   </div>
+   {apiState.error&&<div className="analysis-error" role="alert">{apiState.error}</div>}
+   {apiState.loading&&!apiState.sources.length&&!apiState.error&&<p>Checking API and database…</p>}
+   {!apiState.loading&&!apiState.error&&apiState.sources.length===0&&<div className="empty-state"><Database size={22}/><span>No marketplace sources are configured.</span></div>}
+   {apiState.sources.map(source=>{const state=sourceStatus(source);return <div className="source-detail source-catalog-row" key={source.source_key}><span><b>{source.name}</b><small>{source.access_method} · permission {source.permission_status}{source.permission_reference_present?' · reference recorded':''}</small><small>{source.connector_available?'Connector registered':'No connector registered'} · {source.permitted_categories.length?source.permitted_categories.join(', '):'no approved categories'}</small></span><span className={`status-pill ${state.tone}`}>{state.label}</span></div>})}
+  </section>
    {apiState.sources.some(source=>source.permission_status==='approved'&&!source.connector_available)&&<div className="callout-note"><ShieldCheck size={17}/><span>Permission is approved for some sources, but collection remains off until a source-specific connector is registered. This protects your access agreement and prevents unsupported scraping.</span></div>}
    <div className="callout-note"><ShieldCheck size={17}/><span>Respect source terms, rate limits and data-use permissions. The Jiji connector checks robots.txt, stays disabled until explicitly approved, and does not collect seller contact details. Imported data is not independently verified.</span></div>
  </>

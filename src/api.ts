@@ -139,4 +139,23 @@ export function getAnalysisStatus(): Promise<AnalysisStatus> {
   return get<AnalysisStatus>('/api/analysis/status')
 }
 
+export async function runManualCollection(accessToken: string): Promise<void> {
+  const response = await fetch(`${API_BASE_URL}/api/admin/collection-runs/dispatch`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}` },
+  })
+  let body: unknown
+  try {
+    body = await response.json()
+  } catch {
+    throw new Error(`The collection service returned an invalid response (${response.status}).`)
+  }
+  if (!response.ok) {
+    const detail = typeof body === 'object' && body !== null && 'detail' in body
+      ? String(body.detail)
+      : `Request failed (${response.status}).`
+    throw new Error(detail)
+  }
+}
+
 export { API_BASE_URL, API_READ_TOKEN }
